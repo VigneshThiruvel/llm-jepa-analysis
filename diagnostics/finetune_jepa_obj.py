@@ -29,6 +29,20 @@ finetune_padfix (imported). Extra flags, popped before finetune's parser sees ar
                                   copy of the whole model (--byol_tau 0.996), updated at the start
                                   of every step (grad_accum must be 1), second no-grad forward
 
+  --jepa_obj=uniformity           Wang & Isola uniformity only, no positive pairs (2026-11-30 placebo):
+                                  mean over T and C of log mean_{i<j} exp(-2 ||z_i - z_j||^2), z = normalized
+                                  pooled state, gathered over ranks
+  --jepa_until_step=N             JEPA weight 0 from optimizer step N on (timing, "early only")
+  --jepa_from_step=N              JEPA weight 0 before optimizer step N ("late only")
+  --jepa_lbd_sched=const|cosdecay cosdecay: lambda * 0.5 (1 + cos(pi step / max_steps))
+  --jepa_detach=none|code|text    stop the JEPA gradient into the backbone through that side's pooled state
+  --jepa_view_file=<jsonl>        Block G: the JEPA Code branch is a different view. Rows {user, assistant, view};
+                                  finetune.get_assistant_messages returns the view of the row whose (user,
+                                  assistant) contents match (KeyError if none). The LM rows are untouched.
+  --save_final_only=1             no intermediate checkpoints (save_strategy="no"); finetune.py's final save_model
+                                  still writes the model (Block F: 83-epoch runs on 5% subsets)
+  (2026-11-30 flags; their defaults leave the loss bit-identical to before.)
+
   --jepa_obj=cos --jepa_layer=-1 --jepa_pool=last reproduces finetune.py's term exactly.
 Requires --additive_mask (the only JEPA path the sweep uses). Logs, besides lm_loss /
 jepa_loss: jepa_pos (mean pos cos), jepa_gap (pos - mean neg cos) and jepa_r1 (top-1
@@ -55,11 +69,20 @@ JEPA_GATHER = _pop_arg("jepa_gather", "1") == "1"
 VIC_VAR = float(_pop_arg("vic_var", "1.0"))
 VIC_COV = float(_pop_arg("vic_cov", "0.04"))
 BYOL_TAU = float(_pop_arg("byol_tau", "0.996"))
+JEPA_UNTIL = int(_pop_arg("jepa_until_step", "-1"))
+JEPA_FROM = int(_pop_arg("jepa_from_step", "-1"))
+JEPA_SCHED = _pop_arg("jepa_lbd_sched", "const")
+JEPA_DETACH = _pop_arg("jepa_detach", "none")
+JEPA_VIEW_FILE = _pop_arg("jepa_view_file", "")
+SAVE_FINAL_ONLY = _pop_arg("save_final_only", "0") == "1"
 PROJ_DIM = 256
-assert JEPA_OBJ in ("cos", "infonce", "vicreg", "infonce_proj", "byol"), JEPA_OBJ
+assert JEPA_OBJ in ("cos", "infonce", "vicreg", "infonce_proj", "byol", "uniformity"), JEPA_OBJ
+assert JEPA_SCHED in ("const", "cosdecay"), JEPA_SCHED
+assert JEPA_DETACH in ("none", "code", "text"), JEPA_DETACH
 assert JEPA_POOL in ("last", "mean"), JEPA_POOL
 
 import copy  # noqa: E402
+import math  # noqa: E402
 
 import torch  # noqa: E402
 import torch.nn as nn  # noqa: E402
@@ -125,6 +148,30 @@ def setup_model_and_tokenizer(*args, **kwargs):
 
 finetune.setup_model_and_tokenizer = setup_model_and_tokenizer
 
+if SAVE_FINAL_ONLY:
+    _TrainingArguments = finetune.TrainingArguments
+
+    def _training_arguments_final_only(*args, **kwargs):
+        kwargs["save_strategy"] = "no"
+        return _TrainingArguments(*args, **kwargs)
+
+    finetune.TrainingArguments = _training_arguments_final_only
+
+if JEPA_VIEW_FILE:
+    import json  # noqa: E402
+
+    _VIEWS = {}
+    with open(JEPA_VIEW_FILE) as _f:
+        for _line in _f:
+            _r = json.loads(_line)
+            _VIEWS.setdefault((_r["user"], _r["assistant"]), _r["view"])
+
+    def get_assistant_messages_view(model_name, dataset, messages):
+        assert "google/gemma" not in model_name, "--jepa_view_file: Llama-style templates only"
+        return [{"role": "assistant", "content": _VIEWS[(messages[1]["content"], messages[2]["content"])]}]
+
+    finetune.get_assistant_messages = get_assistant_messages_view
+
 _save = finetune.RepresentationTrainer._save
 
 
@@ -159,6 +206,18 @@ def byol_target(self, model):
     return self._target
 
 
+def lbd_eff(self):
+    """The JEPA weight at the current optimizer step (self.lbd unless a timing flag is set)."""
+    s = self.state.global_step
+    if JEPA_UNTIL >= 0 and s >= JEPA_UNTIL:
+        return 0.0
+    if JEPA_FROM >= 0 and s < JEPA_FROM:
+        return 0.0
+    if JEPA_SCHED == "cosdecay":
+        return self.lbd * 0.5 * (1.0 + math.cos(math.pi * s / max(self.state.max_steps, 1)))
+    return self.lbd
+
+
 def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
     assert self.additive_mask, "finetune_jepa_obj.py supports the --additive_mask path only"
     fr = self.forward(model, inputs)  # finetune's forward: packs Text+Code, one model call
@@ -172,6 +231,10 @@ def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=N
         packed = inputs["input_ids_user"]  # build_with_additive_mask packed Code in, in place
         u = pool(hs, packed, self._last_token_user)
         a = pool(hs, packed, self._last_token_assistant)
+        if JEPA_DETACH == "code":
+            a = a.detach()
+        elif JEPA_DETACH == "text":
+            u = u.detach()
         if os.environ.get("JEPA_OBJ_DEBUG") and not getattr(self, "_dbg_done", False) \
                 and int(os.environ.get("LOCAL_RANK", "0")) == 0:
             self._dbg_done = True
@@ -199,6 +262,11 @@ def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=N
             self._byol_tgt_pos = float(F.cosine_similarity(zu.detach().float(), zt.float(), dim=-1).mean())
         elif JEPA_OBJ == "cos":
             jepa_loss = 1.0 - pos.mean()
+        elif JEPA_OBJ == "uniformity":
+            jepa_loss = 0.0
+            for z in (u, a):
+                z_all, _ = gather(F.normalize(z.float(), dim=-1))
+                jepa_loss = jepa_loss + 0.5 * torch.pdist(z_all, p=2).pow(2).mul(-2.0).exp().mean().log()
         elif JEPA_OBJ in ("infonce", "infonce_proj"):
             a_all, off = gather(a)
             logits = F.normalize(u, dim=-1) @ F.normalize(a_all, dim=-1).T / JEPA_TAU
@@ -227,7 +295,11 @@ def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=N
             }
             if JEPA_OBJ == "byol":
                 self._diag["byol_tgt_pos"] = self._byol_tgt_pos
-    total_loss = self.gamma * lm_loss + self.lbd * jepa_loss
+    lbd = lbd_eff(self) if (JEPA_UNTIL >= 0 or JEPA_FROM >= 0 or JEPA_SCHED != "const") else self.lbd
+    total_loss = self.gamma * lm_loss + lbd * jepa_loss
+    self._lm_t, self._jepa_t, self._lbd_eff = lm_loss, jepa_loss, lbd  # for finetune_jepa_grad.py
+    if hasattr(self, "_diag") and lbd != self.lbd:
+        self._diag["lbd_eff"] = lbd
     self._last_lm_loss = float(lm_loss.detach())
     self._last_jepa_loss = float(jepa_loss.detach()) if torch.is_tensor(jepa_loss) else float(jepa_loss)
     return (total_loss, main_outputs) if return_outputs else total_loss
@@ -251,5 +323,7 @@ finetune.RepresentationTrainer.build_with_additive_mask = build_with_additive_ma
 if __name__ == "__main__":
     if int(os.environ.get("LOCAL_RANK", "0")) == 0:
         print(f"[jepa_obj] obj={JEPA_OBJ} tau={JEPA_TAU} layer={JEPA_LAYER} pool={JEPA_POOL} "
-              f"gather={JEPA_GATHER} vic_var={VIC_VAR} vic_cov={VIC_COV} byol_tau={BYOL_TAU}", flush=True)
+              f"gather={JEPA_GATHER} vic_var={VIC_VAR} vic_cov={VIC_COV} byol_tau={BYOL_TAU} "
+              f"until={JEPA_UNTIL} from={JEPA_FROM} sched={JEPA_SCHED} detach={JEPA_DETACH} "
+              f"view_file={JEPA_VIEW_FILE or '-'}", flush=True)
     finetune.main()

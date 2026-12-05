@@ -31,7 +31,10 @@
 set -euo pipefail
 
 DS=${DS:-synth}
-LR=2e-5; MAX_NEW_TOKENS=256; EPOCHS=4
+LR=2e-5; MAX_NEW_TOKENS=256; EPOCHS=${EPOCHS:-4}
+# 2026-11-30 (Block F): TRAIN_FILE may contain {seed} (per-seed subsets); SAVE_FINAL_ONLY=1 replaces the per-epoch
+# checkpoints with a final save only. Defaults reproduce the earlier behaviour.
+TRAIN_FILE=${TRAIN_FILE:-datasets/${DS}_train.jsonl}
 DATE=${DATE:-22 Sep 2026}
 PAD='<|finetune_right_pad_id|>'
 OUT_ROOT=${OUT_ROOT:-diag_runs/jepa_null/phaseC/${DS}}
@@ -85,11 +88,18 @@ IFS=: read -r ARM LBD K OBJ LAYER POOL EXTRA <<< "${SPEC}"
 EXTRA_ARGS=()
 IFS=, read -r -a _ex <<< "${EXTRA:-}"
 for e in "${_ex[@]}"; do [ -n "${e}" ] && EXTRA_ARGS+=("--${e}"); done
+# 2026-11-30: arms whose extra flags name a gradient-surgery option train with finetune_jepa_grad.py
+# (which imports finetune_jepa_obj.py); every other arm is unchanged.
+TRAIN_PY=diagnostics/finetune_jepa_obj.py
+case ",${EXTRA:-}," in *,pcgrad=*|*,grad_log_every=*|*,jepa_layers=*) TRAIN_PY=diagnostics/finetune_jepa_grad.py ;; esac
 
 export MASTER_ADDR=$(hostname -I | awk '{print $1}')
 export MASTER_PORT=$((29900 + TASK))
 
 TAG="${LBD}_${K}_${SEED}"
+TRAIN_FILE=${TRAIN_FILE//\{seed\}/${SEED}}
+SAVE_ARGS=(--save_epoch_checkpoints)
+[ -n "${SAVE_FINAL_ONLY:-}" ] && SAVE_ARGS=(--save_final_only=1)
 RUN_DIR=${OUT_ROOT}/${ARM}/${TAG}
 CKPT_DIR=${RUN_DIR}/checkpoints
 [ -n "${RERUN:-}" ] && rm -rf "${RUN_DIR}"
@@ -102,19 +112,20 @@ cat > "${RUN_DIR}/config.json" <<EOF
  "jepa_obj": "${OBJ}", "jepa_layer": "${LAYER}", "jepa_pool": "${POOL}", "extra": "${EXTRA:-}",
  "pad_token": "${PAD}", "date_string": "${DATE}", "lr": "${LR}", "lbd": ${LBD}, "k": ${K},
  "seed": ${SEED}, "epochs": ${EPOCHS}, "batch_size": 16, "grad_accum": 1,
+ "train_file": "${TRAIN_FILE}", "n_train": $(wc -l < "${TRAIN_FILE}"),
  "model": "${MODEL}", "max_new_tokens": ${MAX_NEW_TOKENS}, "stage": "jepa_null_phaseC"}
 EOF
 
 # --- 1. Train ---
-COMMON=(--train_file datasets/${DS}_train.jsonl --output_dir=${CKPT_DIR} --num_epochs=${EPOCHS}
+COMMON=(--train_file "${TRAIN_FILE}" --output_dir=${CKPT_DIR} --num_epochs=${EPOCHS}
         --finetune_seed=${SEED} --model_name=${MODEL} --learning_rate=${LR}
-        --batch_size=16 --grad_accum=1 --save_epoch_checkpoints
+        --batch_size=16 --grad_accum=1 "${SAVE_ARGS[@]}"
         --pad_token="${PAD}" --train_date_string="${DATE}")
 if [ ! -f "${CKPT_DIR}/model.safetensors" ]; then
   if [ "${LBD}" = "0.0" ]; then
     torchrun --nproc_per_node=4 diagnostics/finetune_jepa_obj.py "${COMMON[@]}" --predictors=0 --regular
   else
-    torchrun --nproc_per_node=4 diagnostics/finetune_jepa_obj.py "${COMMON[@]}" \
+    torchrun --nproc_per_node=4 ${TRAIN_PY} "${COMMON[@]}" \
       --lbd=${LBD} --predictors=${K} --last_token=-2 --additive_mask \
       --jepa_obj=${OBJ} --jepa_layer=${LAYER} --jepa_pool=${POOL} "${EXTRA_ARGS[@]}"
   fi
@@ -122,6 +133,7 @@ else
   echo "=== ${ARM}/${TAG}: final model present, skipping training ==="
 fi
 cp -f "${CKPT_DIR}/trainer_state.json" "${RUN_DIR}/trainer_state.json" 2>/dev/null || true
+cp -f "${CKPT_DIR}/grad_log.jsonl" "${RUN_DIR}/grad_log.jsonl" 2>/dev/null || true
 rm -rf "${CKPT_DIR}"/checkpoint-*
 
 # --- 2. Per-example eval, date pinned ---

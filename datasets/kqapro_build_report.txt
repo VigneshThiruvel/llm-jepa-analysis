@@ -1,0 +1,14 @@
+source train 94376 -> sample 30000 (seed 0); test = official val (11797)
+question overlap train/test: 0
+[train] n=30000 gold_exec_ok=29888 (0.9963) gold_exec_wrong=112 (0.0037)
+[train] view lines: mean 5.2  p50 5  p99 12  max 21  answer-only views 698
+[train] qtype: QueryRelation:4329, SelectBetween:4178, QueryAttr:3700, What:3542, Count:3499, QueryAttrQualifier:3060, QueryRelationQualifier:2653, VerifyStr:1767, SelectAmong:1330, VerifyYear:1221, VerifyNum:664, VerifyDate:57
+[test] n=11797 gold_exec_ok=11762 (0.9970) gold_exec_wrong=35 (0.0030)
+[test] view lines: mean 5.2  p50 5  p99 13  max 22  answer-only views 269
+[test] qtype: QueryRelation:1786, SelectBetween:1604, What:1458, QueryAttr:1418, Count:1318, QueryAttrQualifier:1214, QueryRelationQualifier:1004, VerifyStr:717, SelectAmong:548, VerifyYear:459, VerifyNum:258, VerifyDate:13
+duplicate (question, program) keys in train: 2
+example view:
+Georgia national football team | instance of | national association football team
+Georgia national football team | ranking | 78 | review score by | FIFA
+answer | FIFA
+example program: Find <arg> Georgia national football team <func> QueryAttrQualifier <arg> ranking <arg> 78 <arg> review score by
